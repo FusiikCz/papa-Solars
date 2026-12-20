@@ -59,4 +59,38 @@ def test_sqlite_keeps_history_and_separates_outages(tmp_path):
     series = store.cell_history(row["id"], 1, moment - timedelta(minutes=5))
     assert series == [{"t": series[0]["t"], "mv": 3310}]
     assert store.cell_history(row["id"], 4, moment - timedelta(minutes=5)) == []
+
+    moved = store.upsert_battery(
+        ip="192.168.100.40",
+        logger_serial=99,
+        mac="AA",
+        name=None,
+        manufacturer="Pylon",
+        model="Force_H2",
+        firmware="V2.0",
+        bms_serial="ABC",
+        module_count=1,
+        cell_count=2,
+        seen=utcnow(),
+    )
+    assert moved["id"] == row["id"]
+    assert moved["ip"] == "192.168.100.40"
+    assert len(store.list_batteries()) == 1
+    assert store.history(row["id"], moment - timedelta(minutes=5))[0]["soc"] == 80
+
+    other = store.upsert_battery(
+        ip="192.168.100.41",
+        logger_serial=100,
+        mac="BB",
+        name="Druhý",
+        manufacturer="Pylon",
+        model="Force_H2",
+        firmware="V2.0",
+        bms_serial="DEF",
+        module_count=1,
+        cell_count=2,
+        seen=utcnow(),
+    )
+    assert other["id"] != row["id"]
+    assert len(store.list_batteries()) == 2
     store.close()

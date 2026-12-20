@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import threading
 from datetime import datetime, timedelta, timezone
@@ -36,6 +37,7 @@ SNAPSHOT_COLUMNS = (
     "quality_notes",
 )
 JSON_COLUMNS = {"modules", "cells", "alarms", "notices", "quality_notes"}
+log = logging.getLogger(__name__)
 
 
 def utcnow() -> datetime:
@@ -101,6 +103,11 @@ class Store:
         statements = _schema(self.kind)
         for statement in statements:
             self._run(statement)
+        for statement in _identity_indexes():
+            try:
+                self._run(statement)
+            except Exception as exc:
+                log.warning("Index identity baterie se nepodařilo založit: %s", exc)
 
     def _connect_postgres(self) -> None:
         import time
@@ -157,6 +164,39 @@ class Store:
             return value
         return json.loads(value)
 
+    def find_battery(
+        self,
+        *,
+        ip: str,
+        logger_serial: int,
+        mac: str | None,
+        bms_serial: str | None,
+    ) -> dict | None:
+        """Stejný solár i po změně IP. Nejdřív BMS, pak logger, pak MAC, pak adresa."""
+        rows = self.list_batteries()
+        bms = (bms_serial or "").strip()
+        if bms:
+            for row in rows:
+                if (row.get("bms_serial") or "").strip() == bms:
+                    return row
+        serial = int(logger_serial or 0)
+        if serial:
+            for row in rows:
+                if int(row.get("logger_serial") or 0) == serial:
+                    return row
+        wanted = _norm_mac(mac)
+        if wanted:
+            for row in rows:
+                if _norm_mac(row.get("mac")) == wanted:
+                    return row
+        same_ip = [row for row in rows if row["ip"] == ip]
+        for row in same_ip:
+            if int(row.get("logger_serial") or 0) == serial:
+                return row
+        if len(same_ip) == 1:
+            return same_ip[0]
+        return None
+
     def upsert_battery(
         self,
         *,
@@ -172,9 +212,13 @@ class Store:
         cell_count: int | None,
         seen: datetime | None,
     ) -> dict:
-        current = self._one(
-            "SELECT * FROM batteries WHERE ip = %s AND logger_serial = %s",
-            (ip, logger_serial),
+        bms_serial = (bms_serial or "").strip() or None
+        mac = (mac or "").strip() or None
+        current = self.find_battery(
+            ip=ip,
+            logger_serial=logger_serial,
+            mac=mac,
+            bms_serial=bms_serial,
         )
         if current is None:
             self._run(
@@ -200,9 +244,12 @@ class Store:
                 ),
             )
         else:
+            kept_serial = int(logger_serial or 0) or int(current["logger_serial"] or 0)
             self._run(
                 """
                 UPDATE batteries SET
+                    ip = %s,
+                    logger_serial = %s,
                     mac = COALESCE(%s, mac),
                     name = COALESCE(%s, name),
                     manufacturer = COALESCE(%s, manufacturer),
@@ -215,6 +262,8 @@ class Store:
                 WHERE id = %s
                 """,
                 (
+                    ip,
+                    kept_serial,
                     mac,
                     name,
                     manufacturer,
@@ -227,10 +276,12 @@ class Store:
                     current["id"],
                 ),
             )
-        row = self._one(
-            "SELECT * FROM batteries WHERE ip = %s AND logger_serial = %s",
-            (ip, logger_serial),
-        )
+        row = self._one("SELECT * FROM batteries WHERE id = %s", (current["id"] if current else 0,))
+        if row is None:
+            row = self._one(
+                "SELECT * FROM batteries WHERE ip = %s AND logger_serial = %s",
+                (ip, int(logger_serial or 0)),
+            )
         return _battery_row(row)
 
     def set_logger_serial(self, battery_id: int, serial: int) -> None:
@@ -346,6 +397,25 @@ class Store:
             }
             for row in rows
         ]
+
+
+def _norm_mac(value: str | None) -> str:
+    return "".join(ch for ch in (value or "").upper() if ch not in ":- ")
+
+
+def _identity_indexes() -> list[str]:
+    return [
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS batteries_bms_serial
+        ON batteries(bms_serial)
+        WHERE bms_serial IS NOT NULL AND bms_serial <> ''
+        """,
+        """
+        CREATE UNIQUE INDEX IF NOT EXISTS batteries_logger_serial
+        ON batteries(logger_serial)
+        WHERE logger_serial <> 0
+        """,
+    ]
 
 
 def _battery_row(row: dict | None) -> dict:

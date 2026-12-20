@@ -28,6 +28,23 @@ READ_PLAN = (
 )
 
 
+def _norm_mac(value: str | None) -> str:
+    return "".join(ch for ch in (value or "").upper() if ch not in ":- ")
+
+
+def _known_device(rows: list[dict], item: dict) -> dict | None:
+    """Známý solár na nové adrese. Shoda je logger nebo MAC, ne samotná IP."""
+    serial = int(item.get("serial") or 0)
+    mac = _norm_mac(item.get("mac"))
+    for row in rows:
+        if serial and int(row.get("logger_serial") or 0) == serial:
+            return row
+        have = _norm_mac(row.get("mac"))
+        if mac and have and mac == have:
+            return row
+    return None
+
+
 def friendly(ip: str, exc: Exception) -> str:
     if isinstance(exc, TimeoutError):
         return f"{ip} neodpověděl"
@@ -177,6 +194,7 @@ class Hub:
         self.config_errors = config_errors
         self.extra_networks = networks or []
         self._lans = []
+        self._fresh_ids: set[int] = set()
         self.poll_seconds = poll_seconds
         self.discovery_seconds = discovery_seconds
         self.batteries: dict[int, dict] = {}
@@ -319,7 +337,17 @@ class Hub:
 
     async def poll(self) -> None:
         targets: dict[str, dict] = {}
-        for row in self.store.list_batteries():
+        known = self.store.list_batteries()
+        claimed: set[int] = set()
+        for item in self.candidates.values():
+            if not (item.get("is_force_h2") or item.get("configured")):
+                continue
+            row = _known_device(known, item)
+            if row is not None:
+                claimed.add(row["id"])
+        for row in known:
+            if row["id"] in claimed or row["ip"] in targets:
+                continue
             targets[row["ip"]] = {
                 "ip": row["ip"],
                 "serial": int(row["logger_serial"] or 0),
@@ -372,7 +400,9 @@ class Hub:
                 return await asyncio.to_thread(_read_battery, item)
 
         results = await asyncio.gather(*(one(item) for item in targets.values()))
-        for result in results:
+        self._fresh_ids: set[int] = set()
+        ordered = sorted(results, key=lambda item: not item.get("ok"))
+        for result in ordered:
             self._apply(result)
 
     def _apply(self, result: dict) -> None:
@@ -386,9 +416,10 @@ class Hub:
             self.store.set_logger_serial(row["id"], serial)
             row = self._match(result["ip"], serial)
         if not result.get("ok"):
-            if row is None:
-                self._remember_other(result)
-                log.info("Mimo diagnostiku %s: %s", result["ip"], result.get("error"))
+            if row is None or row["id"] in self._fresh_ids:
+                if row is None:
+                    self._remember_other(result)
+                    log.info("Mimo diagnostiku %s: %s", result["ip"], result.get("error"))
                 return
             self.store.insert_snapshot(_snapshot(row["id"], now, None, result.get("error")))
             last = self.store.last_success(row["id"])
@@ -397,6 +428,12 @@ class Hub:
             return
 
         reading = result["reading"]
+        previous = self.store.find_battery(
+            ip=result["ip"],
+            logger_serial=int(result["serial"] or 0),
+            mac=result.get("mac"),
+            bms_serial=reading.get("bms_serial"),
+        )
         saved = self.store.upsert_battery(
             ip=result["ip"],
             logger_serial=int(result["serial"] or 0),
@@ -411,7 +448,16 @@ class Hub:
             seen=now,
         )
         self.store.insert_snapshot(_snapshot(saved["id"], now, reading, None))
+        self._fresh_ids.add(saved["id"])
         self.batteries[saved["id"]] = live_battery(saved, reading, now, now)
+        if previous and previous["ip"] != saved["ip"]:
+            log.info(
+                "Baterie %s zůstává záznam %s, adresa se změnila z %s na %s",
+                saved.get("bms_serial") or saved["id"],
+                saved["id"],
+                previous["ip"],
+                saved["ip"],
+            )
         log.info(
             "Force H2 %s SOC %s %%  %s V  %s A",
             result["ip"],
