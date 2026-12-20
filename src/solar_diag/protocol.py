@@ -164,7 +164,7 @@ class SolarmanClient:
                 pass
             self.sock = None
 
-    def read_holding(self, address: int, quantity: int) -> list[int]:
+    def read_holding(self, address: int, quantity: int, retry: bool = True) -> list[int]:
         if self.sock is None:
             raise ProtocolError("není otevřené spojení")
         self.sequence = (self.sequence + 1) & 0xFF or 1
@@ -173,6 +173,7 @@ class SolarmanClient:
         self.sock.sendall(frame)
         buf = b""
         deadline = time.monotonic() + self.timeout
+        learned = 0
         while time.monotonic() < deadline:
             self.sock.settimeout(max(0.05, deadline - time.monotonic()))
             try:
@@ -192,6 +193,14 @@ class SolarmanClient:
                     continue
                 resp_serial, modbus = parsed
                 if self.serial == 0 and resp_serial:
+                    learned = resp_serial
                     self.serial = resp_serial
-                return parse_read_response(modbus, self.slave, quantity)
+                try:
+                    return parse_read_response(modbus, self.slave, quantity)
+                except ProtocolError:
+                    if learned and retry:
+                        return self.read_holding(address, quantity, retry=False)
+                    raise
+        if learned and retry:
+            return self.read_holding(address, quantity, retry=False)
         raise TimeoutError(f"{self.ip} neodpověděl na čtení {address:#06x}")
