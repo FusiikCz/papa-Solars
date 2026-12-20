@@ -1,12 +1,12 @@
 # Diagnostika Pylontech Force H2
 
-Sběr běží pořád a dívá se **jen do sítě `192.168.99.0/24`**. Jinou adresu nepřijme ani z `config.yaml`. Dashboard staré hodnoty neukazuje jako aktuální stav: když baterie neodpoví, je na obrazovce výpadek.
+Sběr běží pořád a soláry hledá po jednotlivých sítích. Vždy je mezi nimi `192.168.99.0/24`, k tomu každá skutečná místní síť počítače. Veřejné adresy a virtuální adaptéry se neprohledávají. Dashboard staré hodnoty neukazuje jako aktuální stav: když baterie neodpoví, je na obrazovce výpadek.
 
 Program je jen na čtení. Do BMS nic nezapisuje. OpenVPN je cesta k téhle stránce, ne k baterii.
 
 ## Spuštění
 
-Na počítači, který má cestu do `192.168.99.0/24`:
+Na počítači v domě:
 
 ```powershell
 py -3.13 -m venv .venv
@@ -20,9 +20,9 @@ Stránka je na [http://localhost:8080](http://localhost:8080). Historie je v `da
 
 PostgreSQL je volitelný. Obraz pro domácí server ho má v sobě. Když ho chcete i mimo Docker, do prostředí s běžným CPythonem přidejte `psycopg[binary]` a nastavte `DATABASE_URL`.
 
-Při prvním startu Windows může chtít povolit Python v soukromých sítích. Bez toho discovery na UDP 48899 neuvidí odpověď. Procházení TCP 8899 v `192.168.99.1`–`192.168.99.254` běží i tak.
+Při prvním startu Windows může chtít povolit Python v soukromých sítích. Bez toho discovery na UDP 48899 neuvidí odpověď. Procházení TCP 8899 v každé prohledávané síti běží i tak.
 
-Když logger na discovery neodpovídá, dopište ho do `config.yaml`. IP musí být `192.168.99.x`, sériové číslo je číslo Wi-Fi loggeru:
+Když logger na discovery neodpovídá, dopište ho do `config.yaml`. IP musí být soukromá, sériové číslo je číslo Wi-Fi loggeru:
 
 ```yaml
 devices:
@@ -45,6 +45,6 @@ Na Linuxu v domě může PostgreSQL držet historii a samotný sběr musí vidě
 docker compose -f docker-compose.yml -f docker-compose.server.yml up -d --build
 ```
 
-Port 8080 nepouštějte na internet. K dashboardu se chodí přes OpenVPN na adresu serveru v domě. Port 8899 baterie zůstává jen v `192.168.99.0/24`.
+Port 8080 nepouštějte na internet. K dashboardu se chodí přes OpenVPN na adresu serveru v domě. Port 8899 baterie se nehledá na veřejných adresách.
 
 Jednotka pro automatický start po rebootu je v `deploy/solar-diag.service`.

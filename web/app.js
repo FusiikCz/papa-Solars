@@ -56,7 +56,8 @@ function pair(label, value) {
 
 function render() {
   if (!state) return;
-  net.textContent = `jen ${state.subnet}`;
+  const networks = state.networks && state.networks.length ? state.networks : [state.subnet];
+  net.textContent = networks.join(" · ");
   if (!selectedId && state.batteries[0]) selectedId = state.batteries[0].id;
   const battery = selected();
   const key = battery ? `${battery.id}:${screen.level}:${screen.module}:${screen.cell}` : "empty";
@@ -85,8 +86,10 @@ function heading(battery) {
 }
 
 function linkNote() {
-  if (state.on_link) return "";
-  return `<div class="banner warn"><strong>Tenhle počítač nemá adresu v ${esc(state.subnet)}</strong>Sběr stejně míří jen tam. Zdrojová adresa je ${esc(state.source_ip || "žádná")}.</div>`;
+  const local = state.local_networks || [];
+  if (state.on_link || local.length) return "";
+  const networks = (state.networks || []).join(", ") || state.subnet;
+  return `<div class="banner warn"><strong>Tenhle počítač není v žádné místní síti</strong>Hledám jen v ${esc(networks)}.</div>`;
 }
 
 function configNotes() {
@@ -95,7 +98,8 @@ function configNotes() {
 }
 
 function emptyView() {
-  return `<section class="card"><h2>V ${esc(state.subnet)} teď neodpovídá žádná Force H2</h2><p class="muted">Hledám loggery na TCP 8899 v rozsahu 192.168.99.1–254.</p></section>`;
+  const networks = (state.networks || [state.subnet]).join(", ");
+  return `<section class="card"><h2>V prohledávaných sítích teď neodpovídá žádná Force H2</h2><p class="muted">Hledám loggery na TCP 8899 po sítích ${esc(networks)}.</p></section>`;
 }
 
 function viewFor(battery) {
@@ -340,7 +344,7 @@ function others() {
   const rows = state.other_loggers.map((item) =>
     `<tr><td>${esc(item.ip)}</td><td>${dash(item.serial)}</td><td>${esc(item.model || "")}</td><td>${esc(item.detail || "")}</td></tr>`
   ).join("");
-  return `<section class="card"><h2>Ostatní zařízení v 192.168.99.0/24</h2><table><thead><tr><th>IP</th><th>Logger</th><th>Model</th><th>Poznámka</th></tr></thead><tbody>${rows}</tbody></table></section>`;
+  return `<section class="card"><h2>Ostatní zařízení</h2><table><thead><tr><th>IP</th><th>Logger</th><th>Model</th><th>Poznámka</th></tr></thead><tbody>${rows}</tbody></table></section>`;
 }
 
 function bind() {

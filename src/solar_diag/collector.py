@@ -1,4 +1,4 @@
-"""Sběr. Každý cíl projde assertem, že leží v 192.168.99.0/24."""
+"""Sběr. Každý cíl je soukromá adresa a hledání jde po jednotlivých sítích."""
 
 from __future__ import annotations
 
@@ -36,7 +36,7 @@ def friendly(ip: str, exc: Exception) -> str:
         if code in {errno.ECONNREFUSED, 10061}:
             return f"{ip}: port 8899 odmítl spojení"
         if code in {errno.ENETUNREACH, errno.EHOSTUNREACH, errno.EHOSTDOWN, 10051, 10065, 10064}:
-            return f"{ip}: síť {SOLAR_SUBNET} teď není dostupná"
+            return f"{ip}: tahle síť teď není dostupná"
         if code in {errno.ETIMEDOUT, 10060}:
             return f"{ip} neodpověděl"
         return f"{ip}: {exc.strerror or exc}"
@@ -171,10 +171,12 @@ def _snapshot(battery_id: int, ts: datetime, reading: dict | None, error: str | 
 
 
 class Hub:
-    def __init__(self, store: Store, devices: list[dict], config_errors: list[str], poll_seconds: int, discovery_seconds: int):
+    def __init__(self, store: Store, devices: list[dict], config_errors: list[str], poll_seconds: int, discovery_seconds: int, networks: list[str] | None = None):
         self.store = store
         self.devices = devices
         self.config_errors = config_errors
+        self.extra_networks = networks or []
+        self._lans = []
         self.poll_seconds = poll_seconds
         self.discovery_seconds = discovery_seconds
         self.batteries: dict[int, dict] = {}
@@ -183,6 +185,11 @@ class Hub:
         self.meta: dict = {"phase": "start", "open_8899": 0}
         self._listeners: list[asyncio.Queue] = []
         self._next_discovery = 0.0
+
+    def _status(self) -> dict:
+        status = link_status(self.extra_networks)
+        self._lans = status.pop("lans")
+        return status
 
     def subscribe(self) -> asyncio.Queue:
         queue: asyncio.Queue = asyncio.Queue(maxsize=1)
@@ -200,8 +207,11 @@ class Hub:
             apply_freshness(battery, now, stale_after) for battery in self.batteries.values()
         ]
         batteries.sort(key=lambda item: (item["ip"], item.get("logger_serial") or 0))
+        networks = self.meta.get("networks") or [SOLAR_SUBNET]
         return {
-            "subnet": SOLAR_SUBNET,
+            "subnet": ", ".join(networks),
+            "networks": networks,
+            "local_networks": self.meta.get("local_networks") or [],
             "on_link": self.meta.get("on_link"),
             "source_ip": self.meta.get("source_ip"),
             "phase": self.meta.get("phase", "start"),
@@ -234,16 +244,17 @@ class Hub:
 
     async def run(self) -> None:
         self.load_known()
-        self.meta.update(link_status())
-        log.info("Sběr je uzamčen na %s", SOLAR_SUBNET)
+        self.meta.update(self._status())
+        log.info("Hledám soláry po sítích: %s", ", ".join(self.meta.get("networks") or []))
         if self.meta.get("on_link"):
             log.info("Počítač je v solární síti jako %s", self.meta.get("source_ip"))
-        else:
-            log.warning(
-                "Tenhle počítač nemá adresu v %s. Ptám se jen tam, zdrojová adresa je %s.",
-                SOLAR_SUBNET,
-                self.meta.get("source_ip") or "žádná",
+        elif self.meta.get("local_networks"):
+            log.info(
+                "192.168.99.0/24 odsud není přímo vidět. Místní sítě: %s",
+                ", ".join(self.meta["local_networks"]),
             )
+        else:
+            log.warning("Tenhle počítač nemá místní síť, na které by šlo loggery hledat.")
         for error in self.config_errors:
             log.warning("Konfigurace: %s", error)
         await self.publish()
@@ -267,12 +278,12 @@ class Hub:
 
     async def discover(self) -> None:
         self.meta["phase"] = "discovery"
-        self.meta.update(link_status())
+        self.meta.update(self._status())
         await self.publish()
         static_ips = [device["ip"] for device in self.devices]
         udp, open_ips = await asyncio.gather(
-            asyncio.to_thread(udp_discover, static_ips),
-            tcp_scan(),
+            asyncio.to_thread(udp_discover, self._lans, static_ips),
+            tcp_scan(self._lans),
         )
         found: dict[str, dict] = {item["ip"]: item for item in udp}
         for ip in open_ips:
@@ -300,8 +311,8 @@ class Hub:
         self.meta["open_8899"] = len(open_ips)
         self.meta["last_discovery_at"] = iso(utcnow())
         log.info(
-            "Prohledáno %s: UDP odpovědí %s, otevřený port 8899 na %s adresách",
-            SOLAR_SUBNET,
+            "Prohledány sítě %s: UDP odpovědí %s, otevřený port 8899 na %s adresách",
+            ", ".join(self.meta.get("networks") or []),
             len(udp),
             len(open_ips),
         )
@@ -436,11 +447,11 @@ class Hub:
 def build_hub() -> Hub:
     url = os.environ.get("DATABASE_URL", "sqlite:///data/diag.db")
     path = Path(os.environ.get("CONFIG_PATH", "config.yaml"))
-    devices, errors = load_config(path)
+    devices, errors, networks = load_config(path)
     poll = max(10, int(os.environ.get("POLL_SECONDS", "30")))
     discovery = max(60, int(os.environ.get("DISCOVERY_SECONDS", "300")))
     store = Store(url)
     store.init()
-    hub = Hub(store, devices, errors, poll, discovery)
+    hub = Hub(store, devices, errors, poll, discovery, networks)
     log.info("Interval čtení %s s, prohledání sítě %s s, databáze %s", poll, discovery, url)
     return hub

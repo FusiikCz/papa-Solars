@@ -1,4 +1,4 @@
-"""Volitelný seznam loggerů. Síť se z konfigurace změnit nedá."""
+"""Volitelné sítě a loggery. Veřejné adresy se nepřidají."""
 
 from __future__ import annotations
 
@@ -6,27 +6,36 @@ from pathlib import Path
 
 import yaml
 
-from solar_diag.network import SOLAR_SUBNET, OutsideSolarNetwork, assert_solar_host
+from solar_diag.network import OutsideSolarNetwork, assert_solar_host, configured_network
 
 
-def load_config(path: Path) -> tuple[list[dict], list[str]]:
+def load_config(path: Path) -> tuple[list[dict], list[str], list[str]]:
     if not path.exists():
-        return [], []
+        return [], [], []
     raw = yaml.safe_load(path.read_text(encoding="utf-8")) or {}
     if not isinstance(raw, dict):
-        return [], ["config.yaml musí být mapa s klíčem devices"]
+        return [], ["config.yaml musí být mapa s klíčem devices"], []
 
     errors: list[str] = []
-    requested = raw.get("subnet")
-    if requested is not None and str(requested).strip() != SOLAR_SUBNET:
-        errors.append(
-            f"Síť {requested} se ignoruje. Sběr zůstává na {SOLAR_SUBNET}."
-        )
+    networks: list[str] = []
+    requested = []
+    if raw.get("subnet") is not None:
+        requested.append(raw.get("subnet"))
+    extra = raw.get("networks") or []
+    if isinstance(extra, list):
+        requested.extend(extra)
+    elif extra is not None:
+        errors.append("networks musí být seznam")
+    for item in requested:
+        try:
+            networks.append(str(configured_network(str(item))))
+        except OutsideSolarNetwork as exc:
+            errors.append(str(exc))
 
     devices: list[dict] = []
     entries = raw.get("devices") or []
     if not isinstance(entries, list):
-        return [], errors + ["devices musí být seznam"]
+        return [], errors + ["devices musí být seznam"], networks
 
     for item in entries:
         if not isinstance(item, dict) or "ip" not in item:
@@ -46,4 +55,4 @@ def load_config(path: Path) -> tuple[list[dict], list[str]]:
             continue
         name = str(item["name"]).strip() if item.get("name") else None
         devices.append({"ip": ip, "serial": serial, "name": name})
-    return devices, errors
+    return devices, errors, networks

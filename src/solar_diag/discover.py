@@ -1,4 +1,4 @@
-"""Hledání Solarman loggerů výhradně v 192.168.99.0/24."""
+"""Hledání Solarman loggerů po jednotlivých sítích."""
 
 from __future__ import annotations
 
@@ -8,12 +8,11 @@ import socket
 
 from solar_diag.network import (
     DISCOVERY_PORT,
-    SOLAR_BROADCAST,
     SOLAR_PORT,
+    SOLAR_SUBNET,
+    Lan,
     assert_solar_host,
-    on_solar_link,
-    route_source_ip,
-    solar_host_ips,
+    search_lans,
 )
 
 log = logging.getLogger(__name__)
@@ -22,7 +21,7 @@ PROBE = b"WIFIKIT-214028-READ"
 
 
 def parse_discovery(payload: bytes) -> dict | None:
-    """Odpověď má tvar ip,mac,serial. IP mimo solární síť zahodíme."""
+    """Odpověď má tvar ip,mac,serial. Veřejné adresy zahodíme."""
     if payload.strip(b"\x00") == PROBE:
         return None
     text = payload.decode("ascii", errors="ignore").strip("\x00\r\n ")
@@ -36,26 +35,17 @@ def parse_discovery(payload: bytes) -> dict | None:
     return {"ip": ip, "mac": parts[1] or None, "serial": int(parts[2])}
 
 
-def udp_discover(extra_ips: list[str] | None = None, timeout: float = 2.0) -> list[dict]:
-    source = route_source_ip()
-    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+def _udp_one(lan: Lan, timeout: float) -> dict[str, dict]:
     found: dict[str, dict] = {}
+    sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     try:
         sock.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
-        if source:
-            try:
-                sock.bind((source, 0))
-            except OSError:
-                sock.bind(("", 0))
+        try:
+            sock.bind((lan.source_ip or "", 0))
+        except OSError:
+            sock.bind(("", 0))
         sock.settimeout(timeout)
-        targets = [SOLAR_BROADCAST]
-        for ip in extra_ips or []:
-            try:
-                targets.append(str(assert_solar_host(ip)))
-            except ValueError:
-                continue
-        for target in targets:
-            sock.sendto(PROBE, (target, DISCOVERY_PORT))
+        sock.sendto(PROBE, (lan.broadcast(), DISCOVERY_PORT))
         while True:
             try:
                 data, _addr = sock.recvfrom(1024)
@@ -65,14 +55,59 @@ def udp_discover(extra_ips: list[str] | None = None, timeout: float = 2.0) -> li
             if item:
                 found[item["ip"]] = item
     except OSError as exc:
-        log.warning("Discovery v %s selhalo: %s", SOLAR_BROADCAST, exc)
+        log.warning("Discovery v %s selhalo: %s", lan.cidr, exc)
     finally:
         sock.close()
+    return found
+
+
+def udp_discover(
+    lans: list[Lan] | None = None,
+    extra_ips: list[str] | None = None,
+    timeout: float = 1.5,
+) -> list[dict]:
+    found: dict[str, dict] = {}
+    for lan in lans or []:
+        for ip, item in _udp_one(lan, timeout).items():
+            found[ip] = item
+    if extra_ips:
+        sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        try:
+            sock.settimeout(timeout)
+            for ip in extra_ips:
+                try:
+                    target = str(assert_solar_host(ip))
+                except ValueError:
+                    continue
+                sock.sendto(PROBE, (target, DISCOVERY_PORT))
+            while True:
+                try:
+                    data, _addr = sock.recvfrom(1024)
+                except socket.timeout:
+                    break
+                item = parse_discovery(data)
+                if item:
+                    found[item["ip"]] = item
+        except OSError as exc:
+            log.warning("Discovery na zadané adresy selhalo: %s", exc)
+        finally:
+            sock.close()
     return list(found.values())
 
 
-async def tcp_scan(timeout: float = 0.35, concurrency: int = 60) -> list[str]:
-    """Kdo v solární síti poslouchá na TCP 8899."""
+async def tcp_scan(
+    lans: list[Lan] | None = None,
+    timeout: float = 0.35,
+    concurrency: int = 80,
+) -> list[str]:
+    """Kdo v prohledávaných sítích poslouchá na TCP 8899."""
+    hosts: list[str] = []
+    seen: set[str] = set()
+    for lan in lans or []:
+        for ip in lan.hosts():
+            if ip not in seen:
+                seen.add(ip)
+                hosts.append(ip)
     sem = asyncio.Semaphore(concurrency)
     open_hosts: list[str] = []
 
@@ -95,13 +130,17 @@ async def tcp_scan(timeout: float = 0.35, concurrency: int = 60) -> list[str]:
                         pass
             open_hosts.append(ip)
 
-    await asyncio.gather(*(probe(ip) for ip in solar_host_ips()))
+    await asyncio.gather(*(probe(ip) for ip in hosts))
     return sorted(open_hosts, key=socket.inet_aton)
 
 
-def link_status() -> dict:
-    source = route_source_ip()
+def link_status(extra: list[str] | None = None) -> dict:
+    lans = search_lans(extra)
+    local = [lan for lan in lans if lan.source_ip]
     return {
-        "source_ip": source,
-        "on_link": on_solar_link(source),
+        "lans": lans,
+        "networks": [lan.cidr for lan in lans],
+        "on_link": any(lan.source_ip and lan.cidr == SOLAR_SUBNET for lan in lans),
+        "source_ip": local[0].source_ip if local else None,
+        "local_networks": [lan.cidr for lan in local],
     }
