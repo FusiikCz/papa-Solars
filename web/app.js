@@ -108,7 +108,7 @@ function packView(battery) {
   const tabs = state.batteries.length < 2 ? "" : `<div class="tabs">${state.batteries.map((item) =>
     `<button type="button" data-id="${item.id}" class="${item.id === battery.id ? "active" : ""}">${esc(item.name)}</button>`
   ).join("")}</div>`;
-  return `<section class="stack">${tabs}${comm(battery)}${basics(battery)}${pack(battery)}${stateCard(battery)}${moduleList(battery)}${charts()}${eventList()}</section>`;
+  return `<section class="stack">${tabs}${comm(battery)}${basics(battery)}${pack(battery)}${stateCard(battery)}${outliers(battery)}${moduleList(battery)}${charts()}${eventList()}</section>`;
 }
 
 function comm(battery) {
@@ -127,7 +127,7 @@ function basics(battery) {
     ${pair("Firmware", esc(battery.firmware || "—"))}
     ${pair("Počet modulů", dash(battery.module_count))}
     ${pair("Počet článků", dash(battery.cell_count))}
-  </div></section>`;
+  </div><p class="muted">Force H2 má v každém modulu 30 článků v sérii, bez paralelní dvojice. Čtyři moduly jsou 120 samostatných článků.</p></section>`;
 }
 
 function pack(battery) {
@@ -155,6 +155,41 @@ function stateCard(battery) {
     ${pair("Nejvyšší článek", battery.max_cell_mv == null ? "—" : `${dash(battery.max_cell_mv)} mV · č. ${dash(battery.max_cell_index)}`)}
     ${pair("Nejnižší článek", battery.min_cell_mv == null ? "—" : `${dash(battery.min_cell_mv)} mV · č. ${dash(battery.min_cell_index)}`)}
   </div>${alarmHtml}${notices ? `<ul class="notes">${notices}</ul>` : ""}</section>`;
+}
+
+function cellMedian(battery) {
+  const values = (battery.cells || []).map((item) => item.mv).filter((mv) => mv >= 2000 && mv <= 4500);
+  if (!values.length) return null;
+  const sorted = [...values].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 ? sorted[mid] : (sorted[mid - 1] + sorted[mid]) / 2;
+}
+
+function signedMv(value) {
+  if (value == null) return "—";
+  const rounded = Math.round(value);
+  return `${rounded > 0 ? "+" : ""}${dash(rounded)} mV`;
+}
+
+function outliers(battery) {
+  const mid = cellMedian(battery);
+  if (!battery.communication_ok || mid == null) return "";
+  const ranked = (battery.cells || [])
+    .filter((item) => item.mv >= 2000 && item.mv <= 4500)
+    .map((item) => ({ ...item, delta: item.mv - mid }))
+    .sort((a, b) => a.delta - b.delta);
+  const low = ranked.slice(0, 5);
+  const high = ranked.slice(-5).reverse();
+  const row = (item) => `<button type="button" class="module-btn" data-module="${item.module}" data-cell="${item.index}">
+      <span>Modul ${item.module} · článek ${item.cell}<br><b>${dash(item.mv)} mV</b></span>
+      <span>${signedMv(item.delta)}</span>
+    </button>`;
+  return `<section class="card"><h2>Odchylka od mediánu</h2>
+    <p class="muted">Medián balení je ${dash(Math.round(mid))} mV. Surové napětí při nabíjení roste všem článkům najednou, odchylka ukáže, kdo za ostatními zaostává.</p>
+    <div class="split">
+      <div><h3>Nejníž</h3><div class="module-list">${low.map(row).join("")}</div></div>
+      <div><h3>Nejvýš</h3><div class="module-list">${high.map(row).join("")}</div></div>
+    </div></section>`;
 }
 
 function moduleList(battery) {
@@ -209,7 +244,8 @@ function cellView(battery) {
         ${pair("Modul", String(cell.module))}
         ${pair("Pozice v modulu", String(cell.cell))}
         ${pair("Pořadí v baterii", String(cell.index))}
-        ${pair("Oproti nejnižšímu", cell && battery.min_cell_mv != null ? `${dash(cell.mv - battery.min_cell_mv)} mV` : "—")}
+        ${pair("Odchylka od mediánu", signedMv(cellMedian(battery) == null ? null : cell.mv - cellMedian(battery)))}
+        ${pair("Oproti nejnižšímu", battery.min_cell_mv != null ? `${dash(cell.mv - battery.min_cell_mv)} mV` : "—")}
         ${pair("Oproti průměru modulu", average == null ? "—" : `${dash(Math.round(cell.mv - average))} mV`)}
         ${pair("Teplota modulu", module ? `${dash(module.temp_c, 1)} °C` : "—")}
       </div>
